@@ -19,7 +19,9 @@ When we [introduced HkdfGuard](/blog/introducing-hkdfguard) in October, that key
 
 The data side of HkdfGuard was never at risk. AES-256 keeps about 128 bits of strength against a quantum computer, and SHA-2 and HMAC are unaffected. The risk was the one public-key step: each wrap did an ECDH with the service's P-256 KEK.
 
-Shor's algorithm recovers a P-256 private key from its public key, and with that private key, every wrapping key the KEK ever produced. The public key wasn't hard to find: it sat in the host's key store or KEK files, and in every backup of them. A copy of those files and the stored key files would have been enough to **harvest now and decrypt later**. Key files protect long-lived secrets, so that was the attack worth closing first.
+Now that AI is advancing the ability to crack P-256, something needed to change.  And that's why the Linux and Windows versions are using symmetric encryption throughout the Key Wrapping process as well.  
+
+On the Mac platform, there is no symmetric option, so the Key Wrapping is based on ML-KEM-1024.  
 
 ## What's in the box
 
@@ -57,31 +59,8 @@ The hardware decides the construction. TPMs and HSMs can hold symmetric keys, so
 | Platform | Default | Classical option |
 | --- | --- | --- |
 | Linux | An HMAC-SHA-256 KEK, then AES-256-GCM | None: it is the only suite |
-| Windows | The same symmetric suite, as payload version 2 | ECDH P-256 (payload version 1), only if an administrator sets `ClassicalMode` |
+| Windows | The same symmetric suite as Linux on payload version 2 | ECDH P-256 (payload version 1), only if an administrator sets `ClassicalMode` |
 | macOS 26 and later | ML-KEM-1024 paired with P-256 in the Secure Enclave, then HKDF-SHA512 and AES-256-GCM | ECDH P-256, only if the policy sets `KekSuite` to `P-256` |
-
-### Linux and Windows: no public key at all
-
-The KEK is a 256-bit **HMAC-SHA-256 key**, generated in the TPM or HSM and never exported. Each payload's wrapping key is one block of a NIST SP 800-108 KDF, with the KEK's HMAC as the pseudo-random function:
-
-```text
-K_wrap = HMAC-SHA-256(KEK, [1]_32 || "hkdfguard-wrap-v1" || 0x00 || Context || [256]_32)
-Context = u16le(len(service)) || service || payload header
-```
-
-The payload header holds a fresh random salt and nonce, so every payload gets its own key. The DEK is then sealed with AES-256-GCM. Every function in the construction is NIST-approved, and nothing depends on a discrete-logarithm or factoring problem: a quantum computer gets only Grover's square-root speed-up, which leaves about 128 bits of security.
-
-The KEK's **fingerprint** is now an HMAC output too, with its own label. It identifies the key without revealing anything about it.
-
-### macOS: an ML-KEM-1024 hybrid
-
-A macOS KEK is now two Secure Enclave keys: an **ML-KEM-1024** key and a P-256 key. When the KEK is created, a secret `K` is encapsulated to the ML-KEM key once, and only the ciphertext is kept. From then on, getting `K` back means decapsulating in the enclave. Each payload's key chains two secrets through HKDF-SHA512: `K`, and a per-payload ECDH secret `Z` from the P-256 key. The wrapping key stays secret as long as either one does.
-
-So a `K` captured from memory is useless without this Mac's enclave, and a quantum computer that breaks the P-256 half still learns nothing that gives `K`. Payloads stay at 125 bytes. ML-KEM-1024 in the Secure Enclave needs macOS 26 or later; on an older Mac, provisioning fails rather than quietly falling back to P-256.
-
-### Why it's still called HkdfGuard
-
-The original design ran every wrap through HKDF, and the name came from there. macOS still does. Linux and Windows now derive their wrapping keys with an HMAC-based SP 800-108 KDF instead: a close relative, built from the same HMAC. The name stays.
 
 ## For the security team
 
@@ -102,8 +81,6 @@ What it does not do: it can't protect you from code that is already allowed to u
 
 ### What is still classical
 
-We'd rather say this plainly:
-
 - **Windows hosts with `ClassicalMode` set** use ECDH P-256 payloads, and macOS KEKs created with `KekSuite` `P-256` are P-256 too. Both are opt-ins, for machines that can't do better yet.
 - **A discrete TPM on Linux, at provisioning only.** A new TPM key's authorization value crosses the bus once, in a session salted by P-256 ECDH. Someone who recorded that moment and later broke P-256 could recover it. Every later wrap and unwrap is protected by the authorization value itself, which is symmetric. Firmware and virtual TPMs have no bus.
 - **A discrete TPM on Windows** is an open question: Microsoft doesn't document whether the Platform Crypto Provider encrypts the HMAC response between the TPM and the host.
@@ -114,7 +91,7 @@ The [cryptography guide](/docs/guides/cryptography) has the full construction, b
 
 The new constructions apply to new KEKs. A KEK's type is fixed when it is created, so moving a service over is a rotation:
 
-1. Install the new native library. On Linux, that is 0.9.1 or later.
+1. Install the new native library. On Linux, that is 0.9.2 or later.
 2. Retire the service's KEK and provision a new one, or provision under a new service name and retire the old one last, so old key files keep working while new ones roll out.
 3. Wrap the service's DEKs again under the new KEK.
 
