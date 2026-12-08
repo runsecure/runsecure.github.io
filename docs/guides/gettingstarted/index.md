@@ -42,7 +42,7 @@ reaches your application:
 
 | Key | What it is | Where it lives |
 |---|---|---|
-| **KEK** (key encryption key) | A P-256 key, one per service | Inside the TPM, Secure Enclave or HSM. It can be used there, but never read out. |
+| **KEK** (key encryption key) | One per service: a symmetric HMAC-SHA-256 key on Linux and Windows, an ML-KEM-1024 key on macOS. Post-quantum by default. | Inside the TPM, Secure Enclave or HSM. It can be used there, but never read out. |
 | **DEK** (data encryption key) | 32 random bytes that encrypt your data | On disk only *wrapped*, encrypted under the KEK, in a **key file**. Your application unwraps it into memory at startup. |
 
 Each KEK is named by a **service name**, such as `com.example.orders`. Service names are 1 to

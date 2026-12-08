@@ -163,6 +163,36 @@ reg add HKLM\Software\Policies\HkdfGuard /v KeyStoragePolicy /t REG_DWORD /d 1 /
 This setting also decides where an existing key is *looked for*. Changing it after keys exist
 can make them unreachable. Any value other than `0`, `1` or `2` makes every call fail.
 
+### Choose the cryptography
+
+By default, every key is **post-quantum**: payload version 2, whose KEK is a symmetric
+HMAC-SHA-256 key (an HMAC key in the TPM, or an SP 800-108 key in the software key store), with no
+public key for a quantum computer to break. See [Windows key wrapper](../cryptography/windows.md)
+for the construction. Leave it that way unless you have a reason not to.
+
+`ClassicalMode` set to `1` selects payload version 1 instead, the classical ECDH P-256 KEK. Use it
+only for a machine whose TPM can't create the HMAC key and that must keep its keys in the TPM, or
+one that must keep reading key files wrapped by a release before version 2.
+
+```powershell
+reg add HKLM\Software\Policies\HkdfGuard /v ClassicalMode /t REG_DWORD /d 1 /f   # classical only
+```
+
+| Value | Payload version | KEK |
+|---|---|---|
+| absent or `0` | **2, post-quantum** (the default) | HMAC-SHA-256 key, in the TPM or the software key store |
+| `1` | 1, classical | ECDH P-256 key, in the TPM or the software key store |
+
+**Set it before provisioning, and leave it.** A machine uses exactly one version, for every key
+and key file. Unwrap refuses a key file of the other version before it opens any key, and nothing
+falls back from one version to the other. Changing the setting later makes every existing key
+file unreadable until it is changed back. Any value other than `0` or `1` makes every call fail.
+
+:::warning Upgrading from a release before version 2
+Key files wrapped before version 2 existed are version 1. Before upgrading such a machine, set
+`ClassicalMode` to `1`, or plan to provision again and wrap every DEK again after the upgrade.
+:::
+
 In production, set these values through Group Policy, Intune or Configuration Manager. The
 installer never sets any policy.
 
@@ -338,8 +368,9 @@ Good events to alert on:
 | 1004 | A key was retired. |
 | 1005 | A process read a key file under the developer model. Investigate on any production machine. |
 | 2002 | An existing key has an access list this library would never create. Investigate. |
-| 2003 | Unwrap rejected a tampered, corrupted or misdirected key file. |
+| 2003 | Unwrap rejected a tampered, corrupted or misdirected key file, or one of the payload version this machine doesn't use. |
 | 2006 | Something asked the library to read a file that looks like a plaintext key. Treat that key as exposed. |
+| 2008 | Post-quantum payload version 2 is unavailable: the TPM can't be used for it, and policy rules out the software key store. The event names the reason and the fixes. |
 
 Any local user can write to the Application log, so forward these events to your SIEM rather
 than treating them as tamper-proof evidence.
@@ -373,7 +404,9 @@ On failure, it prints an `error:` line.
 | `this account may not persist key files` | `wrap` ran as an account that isn't a deployer or an elevated administrator | Add the account to `HkdfGuardDeployers`, then sign in again |
 | `hkdfguard_open_file would refuse to read a key file there` | The key folder can be changed by another account, for example anywhere under `C:\ProgramData` | Prepare a folder as in [step 5](#5-prepare-a-folder-for-key-files) |
 | `KEK provider/key open or create failed` | Under `RequireTpm`, there is no usable TPM | Check `Get-Tpm`, and event 2005 for details |
-| `invalid machine policy` | `KeyStoragePolicy` or `SecurityModel` has an invalid value | Correct or remove the value |
+| `invalid machine policy` | `KeyStoragePolicy`, `ClassicalMode` or `SecurityModel` has an invalid value | Correct or remove the value |
+| Status **-13** (`PAYLOAD_VERSION_REFUSED`) | The key file's payload version isn't the one `ClassicalMode` selects: often a version 1 key file after an upgrade | Set `ClassicalMode` back to the version the key files were wrapped under, or provision and wrap them again |
+| Status **-3** with event 2008 | The TPM can't create the post-quantum HMAC key, and `KeyStoragePolicy` is `RequireTpm` | Follow the event's text: fix the TPM, allow the software key store, or set `ClassicalMode` to `1` before provisioning |
 | `service name is missing or malformed` | The name breaks the service-name rules | Use ASCII letters, digits and dots only |
 
 If an application reports status **-39** (`FILE_UNTRUSTED`), the library refused the key

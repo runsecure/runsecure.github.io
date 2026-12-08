@@ -31,7 +31,7 @@ Vault transit also suits on-premises and multi-cloud deployments with no cloud K
 
 | | Native | Cloud or Vault |
 |---|---|---|
-| KEK | A P-256 key in the TPM, Secure Enclave or HSM | A key in AWS KMS, Azure Key Vault, Google Cloud KMS or a Vault transit engine |
+| KEK | A post-quantum key in the TPM, Secure Enclave or HSM: HMAC-SHA-256 on Linux and Windows, ML-KEM-1024 on macOS | A key in AWS KMS, Azure Key Vault, Google Cloud KMS or a Vault transit engine |
 | Identified by | A service name | A key ARN, key identifier, resource name, or Vault address and key name |
 | Who may unwrap | Local accounts and groups the native library allows | Identities the cloud's IAM, or Vault's policies, allow |
 | Each call | Local | A request over the network, in the service's audit log |

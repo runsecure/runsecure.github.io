@@ -186,7 +186,7 @@ See [Getting started on macOS](gettingstarted/macos.md#production-mode-machine-s
 | Default | Production | Production | Development (user-scoped) until a policy lists the service |
 | Security admin | Elevated local administrator | root | `SecurityAdminGroup`, through `sudo` |
 | Deployer | `HkdfGuardDeployers`, `DeployerGroups` | root, `hkdfguard-deployers`, `deployer_groups` | `DeploymentAdminGroup`, through `sudo` |
-| Application | `HkdfGuardUsers` | The provider's own access (`tss`, the derivation secret's group) | LaunchDaemon in the `RunnerGroup` |
+| Application | `HkdfGuardUsers` | The provider's own access (`tss`, the TPM key folder's group, its own `tpm.auth_groups` group) | LaunchDaemon in the `RunnerGroup` |
 | Key files trusted from | SYSTEM, Administrators, TrustedInstaller, deployers | root, deployers | root, or the reading account |
 | Developer mode | `SecurityModel` = `1` | `security_model = "developer"` | No policy for the service |
 | Invalid setting | Every key-file read and `wrap` fails | Every call fails | Every call fails |
