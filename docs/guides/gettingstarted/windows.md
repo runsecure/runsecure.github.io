@@ -350,6 +350,261 @@ with 8.3 short names, and the library refuses a path that contains one.
 The application's account needs to be in `HkdfGuardUsers` (to use the key), and to be able to
 read the key file (through `--group`).
 
+## 8. Encrypt and decrypt secrets from the command line
+
+The key file is all you need to encrypt your application's secrets, such as a database
+password or an API key, from a prompt, and to read them back. Both directions go through
+the library with the key file, so the DEK never leaves `HkdfGuard.dll`:
+
+- **Decrypt** with `hkdfguard.exe decrypt`, which is built into the tool.
+- **Encrypt** with the library's `hkdfguard_encrypt` function. The tool has no `encrypt`
+  command, so a short PowerShell script, below, calls the function for you. It works from
+  PowerShell and from cmd.
+
+Each value is AES-256-GCM, bound to a **secret name** such as `Database:Password`: it
+decrypts only under the name it was encrypted with. This is the format the .NET, Java, Go,
+Node and Python libraries read, so they can use these values too. In their configuration,
+a value is written `enc::v1::` followed by the value, where `v1` is the key's version.
+
+Run both as an account that can use the key and read the key file: the deployer who ran
+`wrap`, which owns the key file, or an account in `HkdfGuardUsers` that is in the key file's
+`--group`. Neither needs an elevated prompt.
+
+### Save the encrypt helper
+
+Save this script as `hkdfguard-encrypt.ps1`. It runs in Windows PowerShell 5.1, which every
+supported Windows includes, and in PowerShell 7.
+
+```powershell
+# hkdfguard-encrypt.ps1: encrypt one secret under the DEK in an HkdfGuard key file.
+#
+# Calls HkdfGuard.dll's hkdfguard_encrypt, so the DEK never leaves the library.
+# Reads the secret from standard input (one trailing newline ignored), or prompts
+# for it when standard input is the console. Prints the encrypted value: bare
+# base64, as `hkdfguard.exe decrypt` reads it. Run it in a process of its own,
+# with powershell -File, never dot-sourced into a shell you keep open.
+param(
+    [Parameter(Mandatory)][string]$KeyFilePath,
+    [Parameter(Mandatory)][string]$ServiceName,
+    [Parameter(Mandatory)][string]$SecretName,
+    [ValidateSet('aesgcm256', 'chachapoly')][string]$Algorithm = 'aesgcm256',
+    [ValidateSet('configuration', 'cache')][string]$Purpose = 'configuration'
+)
+$ErrorActionPreference = 'Stop'
+
+# Load HkdfGuard.dll only by the full path the installer recorded, and only if its signature is valid.
+$dir = (Get-ItemProperty -LiteralPath 'HKLM:\Software\hkdfguard-native-windows').InstallPath
+$dll = Join-Path $dir 'HkdfGuard.dll'
+$signature = Get-AuthenticodeSignature -LiteralPath $dll
+if ($signature.Status -ne 'Valid') { throw "HkdfGuard.dll's signature is $($signature.Status)" }
+Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public static class HkdfGuardNative {
+    [DllImport(@"$dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int hkdfguard_harden_process();
+    [DllImport(@"$dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int hkdfguard_encrypt(byte[] service, byte[] keyFilePath, int algorithm,
+        byte[] aad, int aadLen, byte[] plaintext, int plaintextLen, byte[] output, ref int outputLen);
+}
+"@
+if ([HkdfGuardNative]::hkdfguard_harden_process() -ne 0) { throw 'hkdfguard_harden_process failed' }
+
+if ([Console]::IsInputRedirected) {
+    $buffer = New-Object IO.MemoryStream
+    [Console]::OpenStandardInput().CopyTo($buffer)
+    $secret = $buffer.ToArray()
+    [Array]::Clear($buffer.GetBuffer(), 0, [int]$buffer.Length)
+    $length = $secret.Length
+    if ($length -gt 0 -and $secret[$length - 1] -eq 10) {
+        $length--
+        if ($length -gt 0 -and $secret[$length - 1] -eq 13) { $length-- }
+    }
+} else {
+    # Prompt on stderr and read keys directly, so stdout carries only the value.
+    [Console]::Error.Write('Secret: ')
+    $chars = New-Object char[] 4096
+    $count = 0
+    while (($key = [Console]::ReadKey($true)).Key -ne [ConsoleKey]::Enter) {
+        if ($key.Key -eq [ConsoleKey]::Backspace) {
+            if ($count -gt 0) { $count-- }
+        } elseif ($key.KeyChar -ne [char]0 -and $count -lt $chars.Length) {
+            $chars[$count] = $key.KeyChar
+            $count++
+        }
+    }
+    [Console]::Error.WriteLine()
+    $secret = [Text.Encoding]::UTF8.GetBytes($chars, 0, $count)
+    [Array]::Clear($chars, 0, $chars.Length)
+    $length = $secret.Length
+}
+if ($length -eq 0) { throw 'the secret is empty' }
+
+# The AAD the language libraries bind: a prefix, then the name with only ASCII a-z upper-cased.
+$name = [regex]::Replace($SecretName, '[a-z]', { param($m) $m.Value.ToUpperInvariant() })
+$prefix = @{ configuration = 'HkdfGuard.EncryptedConfiguration:'; cache = 'HkdfGuard.Cache:' }[$Purpose]
+$aad = [Text.Encoding]::UTF8.GetBytes($prefix + $name)
+
+[int]$capacity = 4 * [Math]::Floor(($length + 28 + 2) / 3) + 1
+$out = New-Object byte[] $capacity
+[int]$outLen = $capacity
+try {
+    $rc = [HkdfGuardNative]::hkdfguard_encrypt(
+        [Text.Encoding]::UTF8.GetBytes($ServiceName + "`0"),
+        [Text.Encoding]::UTF8.GetBytes($KeyFilePath + "`0"),
+        @{ aesgcm256 = 1; chachapoly = 2 }[$Algorithm],
+        $aad, $aad.Length, $secret, $length, $out, [ref]$outLen)
+} finally {
+    [Array]::Clear($secret, 0, $secret.Length)
+}
+if ($rc -ne 0) { throw "hkdfguard_encrypt returned $rc" }
+[Text.Encoding]::ASCII.GetString($out, 0, $outLen)
+```
+
+From an elevated prompt, put it in a folder under Program Files, where only administrators
+can change it:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:ProgramFiles\HkdfGuardTools" | Out-Null
+Copy-Item .\hkdfguard-encrypt.ps1 "$env:ProgramFiles\HkdfGuardTools\"
+```
+
+The script checks `HkdfGuard.dll`'s signature before loading it, and calls
+`hkdfguard_harden_process` before reading the secret. It takes the secret from standard input,
+or prompts for it without echo, and never from the command line, where other processes and
+your command history could read it.
+
+**Always run it with `powershell -File`**, in a process of its own, as below. Once a process
+has used a key file, the library keeps it open, and stays loaded, until that process exits:
+don't leave it in a shell you keep open. The commands below pass
+`-ExecutionPolicy RemoteSigned`, which lets that one process run a local script under the
+default policy of Windows client editions. If Group Policy sets the execution policy, sign the
+script instead.
+
+### Encrypt a secret
+
+Give the key file, the service, and the secret name. The script prompts for the secret and
+prints the encrypted value; keep the value wherever is convenient, since it is useless without
+the key.
+
+**PowerShell:**
+
+```powershell
+$encrypt = "$env:ProgramFiles\HkdfGuardTools\hkdfguard-encrypt.ps1"
+
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File $encrypt `
+    -KeyFilePath C:\HkdfGuardKeys\myapp\myapp.v1.key -ServiceName com.example.myapp `
+    -SecretName Database:Password | Set-Content -Encoding ascii db-password.enc
+```
+
+Write the value with `Set-Content -Encoding ascii`, not `>`: in Windows PowerShell 5.1, `>`
+writes UTF-16, which `decrypt --value-file` refuses.
+
+**cmd:**
+
+```bat
+set "ENCRYPT=%ProgramFiles%\HkdfGuardTools\hkdfguard-encrypt.ps1"
+
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File "%ENCRYPT%" ^
+    -KeyFilePath C:\HkdfGuardKeys\myapp\myapp.v1.key -ServiceName com.example.myapp ^
+    -SecretName Database:Password > db-password.enc
+```
+
+```text
+Secret:
+```
+
+Or pipe the secret from the program that holds it, for example Azure Key Vault. In cmd:
+
+```bat
+az keyvault secret show --vault-name myvault --name db-password --query value -o tsv | ^
+    powershell -NoProfile -ExecutionPolicy RemoteSigned -File "%ENCRYPT%" ^
+    -KeyFilePath C:\HkdfGuardKeys\myapp\myapp.v1.key -ServiceName com.example.myapp ^
+    -SecretName Database:Password > db-password.enc
+```
+
+The same pipe works in PowerShell. Windows PowerShell 5.1 sends text to a program in ASCII,
+though, so for a secret with other characters, set
+`$OutputEncoding = [Text.UTF8Encoding]::new($false)` first.
+
+- `-Algorithm chachapoly` encrypts with ChaCha20-Poly1305 instead of AES-256-GCM. Decrypt must
+  name the same algorithm. The language libraries' values are AES-256-GCM, so keep the default,
+  `aesgcm256`, for anything they read.
+- `-Purpose cache` binds the value as the libraries' caches do, rather than as configuration.
+- Each run encrypts with a fresh random nonce, so the same secret gives a different value each
+  time. Both decrypt.
+
+### Decrypt a secret
+
+`hkdfguard.exe decrypt` takes the same key file, service and secret name, plus the algorithm,
+and prints the plaintext.
+
+**PowerShell:**
+
+```powershell
+$exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+
+& $exe decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn com.example.myapp `
+    -alg aesgcm256 -sid Database:Password --value-file db-password.enc
+```
+
+**cmd:**
+
+```bat
+set "HG=C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+
+"%HG%" decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn com.example.myapp ^
+    -alg aesgcm256 -sid Database:Password --value-file db-password.enc
+```
+
+```text
+correct horse battery staple
+```
+
+A value copied from a language library's configuration, such as `appsettings.json`, starts
+with `enc::v1::`. `decrypt` takes the bare value, so strip the prefix first.
+
+**PowerShell:**
+
+```powershell
+$value = 'enc::v1::7XY+OHsBr2Z+fy914SXNke2CR+29ObugvN7YX/5w4rNd/aQBhSu5vVg8ZKYYiX/DCr2Dv5TEWy4='
+& $exe decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn com.example.myapp `
+    -alg aesgcm256 -sid Database:Password -v ($value -replace '^enc::v\d+::', '')
+```
+
+**cmd:**
+
+```bat
+set "VALUE=enc::v1::7XY+OHsBr2Z+fy914SXNke2CR+29ObugvN7YX/5w4rNd/aQBhSu5vVg8ZKYYiX/DCr2Dv5TEWy4="
+"%HG%" decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn com.example.myapp ^
+    -alg aesgcm256 -sid Database:Password -v "%VALUE:enc::v1::=%"
+```
+
+To hand the secret to another program, pipe `--raw`, the exact bytes with no newline, straight
+into it, rather than through a variable. A variable, and above all an environment variable,
+passes the secret on to every program started from that prompt. cmd pipes the bytes unchanged:
+
+```bat
+"%HG%" decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn com.example.myapp ^
+    -alg aesgcm256 -sid Database:Password --value-file db-password.enc --raw | ^
+    myapp-migrate.exe --password-stdin
+```
+
+PowerShell 7.4 and later pipe bytes between two programs unchanged too. Windows PowerShell 5.1
+doesn't: it decodes them as text and adds a newline. There, run the pipe through cmd, with
+`cmd /c`.
+
+- `--value-stdin` reads the value from standard input instead.
+- `--base64` prints the plaintext as base64, for a binary secret. The default text output
+  refuses a plaintext that isn't UTF-8, or that holds control characters when printing to the
+  console.
+- A wrong key file, service, secret name, algorithm or purpose, or an altered value, fails
+  with `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` and prints nothing. Secret names match with
+  ASCII letters in any case: `database:password` decrypts a value encrypted as
+  `Database:Password`.
+
+Every use is in the Application log: event 1008 when a process first opens the key file, and
+2011 when a value fails to authenticate.
+
 ## Monitor it
 
 Every key operation is logged to the Windows **Application** log, source
@@ -408,6 +663,9 @@ On failure, it prints an `error:` line.
 | Status **-13** (`PAYLOAD_VERSION_REFUSED`) | The key file's payload version isn't the one `ClassicalMode` selects: often a version 1 key file after an upgrade | Set `ClassicalMode` back to the version the key files were wrapped under, or provision and wrap them again |
 | Status **-3** with event 2008 | The TPM can't create the post-quantum HMAC key, and `KeyStoragePolicy` is `RequireTpm` | Follow the event's text: fix the TPM, allow the software key store, or set `ClassicalMode` to `1` before provisioning |
 | `service name is missing or malformed` | The name breaks the service-name rules | Use ASCII letters, digits and dots only |
+| `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | `decrypt` was given a different key file, service, secret name, algorithm or purpose from the one the value was encrypted with, or the value was altered | Use the ones it was encrypted with |
+| `hkdfguard_encrypt returned -18` | The account running `hkdfguard-encrypt.ps1` isn't in a group on the key's access list | Run it as the deployer, or add the account to `HkdfGuardUsers` and sign in again |
+| `running scripts is disabled on this system` | The execution policy blocks `hkdfguard-encrypt.ps1` | Run it with `-ExecutionPolicy RemoteSigned`, as shown, or sign it if Group Policy sets the policy |
 
 If an application reports status **-39** (`FILE_UNTRUSTED`), the library refused the key
 file's path or its folder. Common causes:

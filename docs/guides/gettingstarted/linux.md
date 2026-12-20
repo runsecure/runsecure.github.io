@@ -274,11 +274,15 @@ and every folder above it up to `/`, is owned by root or a **deployer** (a membe
 `hkdfguard-deployers`), and writable by nobody else. A key file anywhere under `/tmp`,
 `/var/tmp` or `/dev/shm` is always refused.
 
-Create a folder for the key files. The setgid bit keeps new files in the deployers' group, so
-deployers can share it:
+It also reads key files only from inside the folders the policy allows: by default
+`/etc/hkdfguard/keys` and `/var/lib/hkdfguard/keys`, which the packages create. A key file
+anywhere else is refused with status -40, and `wrap` won't write one there.
+
+Create a folder for the service's key files inside one of them. The setgid bit keeps new files
+in the deployers' group, so deployers can share it:
 
 ```sh
-sudo install -d -o root -g hkdfguard-deployers -m 2775 /etc/myapp/keys
+sudo install -d -o root -g hkdfguard-deployers -m 2775 /etc/hkdfguard/keys/myapp
 ```
 
 `wrap` can run as root, or as a dedicated deployer account. A deployer account needs:
@@ -303,7 +307,7 @@ file:
 
 ```sh
 head -c 32 /dev/urandom | base64 -w0 | sudo hkdfguard wrap \
-    --key-file-path /etc/myapp/keys/myapp.v1.key \
+    --key-file-path /etc/hkdfguard/keys/myapp/myapp.v1.key \
     --service-name com.example.myapp --dek-stdin \
     --group myapp --fingerprint 3f1c...e09a
 ```
@@ -346,7 +350,7 @@ sudo usermod -aG tss,hkdfguard myapp    # the account myapp already has its own 
 The account picks up new groups the next time it starts a session.
 
 **With an HkdfGuard language library** (.NET, Java, Go, Node or Python), configure the service
-name and the key file's full path, `/etc/myapp/keys/myapp.v1.key`. The library loads
+name and the key file's full path, `/etc/hkdfguard/keys/myapp/myapp.v1.key`. The library loads
 `libhkdfguard.so.1` from the system library folder after checking it.
 
 **Calling the C API directly**, load the library by its SONAME, `libhkdfguard.so.1`, which every
@@ -361,6 +365,194 @@ package provides that name. Then:
 Do it once at startup and cache the DEK: every call opens a fresh TPM session. To build C
 against the library, install `libhkdfguard-dev` (or `hkdfguard-devel`) and use
 `pkg-config --cflags --libs hkdfguard`.
+
+## 8. Encrypt and decrypt secrets from the command line
+
+The key file is all you need to encrypt your application's secrets, such as a database
+password or an API key, from a shell, and to read them back. Both directions go through
+the library with the key file, so the DEK never leaves `libhkdfguard.so.1`:
+
+- **Decrypt** with `hkdfguard decrypt`, which is built into the tool.
+- **Encrypt** with the library's `hkdfguard_encrypt` function. The tool has no `encrypt`
+  command, so a short Python script, below, calls the function for you.
+
+Each value is AES-256-GCM, bound to a **secret name** such as `Database:Password`: it
+decrypts only under the name it was encrypted with. This is the format the .NET, Java, Go,
+Node and Python libraries read, so they can use these values too. In their configuration,
+a value is written `enc::v1::` followed by the value, where `v1` is the key's version.
+
+Both need exactly what your application needs: the TPM, the service's `.tpmkey` and
+`.tpmauth` files, and read access to the key file. So run them as the application's account,
+with `sudo -u myapp`, as below. Neither needs the deployer role.
+
+### Save the encrypt helper
+
+Save this script as `hkdfguard-encrypt`. It needs only the distribution's `python3`, 3.9 or
+later; it uses no packages.
+
+```python
+#!/usr/bin/python3 -I
+"""Encrypt one secret under the DEK in an HkdfGuard key file.
+
+Calls the library's hkdfguard_encrypt, so the DEK never leaves the library.
+Reads the secret from standard input (one trailing newline ignored), or
+prompts for it when standard input is a terminal. Prints the encrypted
+value: bare base64, as `hkdfguard decrypt` reads it.
+"""
+import argparse, ctypes, getpass, sys
+
+LIB = "libhkdfguard.so.1"  # by its SONAME, from the system library folder
+ALGORITHMS = {"aesgcm256": 1, "chachapoly": 2}
+PREFIXES = {"configuration": "HkdfGuard.EncryptedConfiguration:", "cache": "HkdfGuard.Cache:"}
+
+p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+p.add_argument("-kf", "--key-file-path", required=True)
+p.add_argument("-sn", "--service-name", required=True)
+p.add_argument("-sid", "--secret-name", required=True)
+p.add_argument("-alg", "--algorithm", choices=ALGORITHMS, default="aesgcm256")
+p.add_argument("--purpose", choices=PREFIXES, default="configuration")
+args = p.parse_args()
+
+lib = ctypes.CDLL(LIB)
+lib.hkdfguard_encrypt.restype = ctypes.c_int
+lib.hkdfguard_encrypt.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,  # service, key_file_path, algorithm
+    ctypes.c_char_p, ctypes.c_int,                   # aad, aad_len
+    ctypes.c_void_p, ctypes.c_int,                   # plaintext, plaintext_len
+    ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]   # out, out_len (in: capacity)
+if lib.hkdfguard_harden_process() != 0:
+    sys.exit("error: hkdfguard_harden_process failed")
+
+if sys.stdin.isatty():
+    secret = bytearray(getpass.getpass("Secret: ").encode())
+else:
+    secret = bytearray(sys.stdin.buffer.read())
+    for ending in (b"\r\n", b"\n"):
+        if secret.endswith(ending):
+            del secret[-len(ending):]
+            break
+if not secret:
+    sys.exit("error: the secret is empty")
+
+# The AAD the language libraries bind: a prefix, then the name with only ASCII a-z upper-cased.
+name = "".join(c.upper() if "a" <= c <= "z" else c for c in args.secret_name)
+aad = (PREFIXES[args.purpose] + name).encode()
+
+plaintext = (ctypes.c_char * len(secret)).from_buffer(secret)
+capacity = 4 * ((len(secret) + 28 + 2) // 3) + 1
+out = ctypes.create_string_buffer(capacity)
+out_len = ctypes.c_int(capacity)
+try:
+    rc = lib.hkdfguard_encrypt(args.service_name.encode(), args.key_file_path.encode(),
+                               ALGORITHMS[args.algorithm], aad, len(aad),
+                               ctypes.addressof(plaintext), len(secret), out, ctypes.byref(out_len))
+finally:
+    ctypes.memset(plaintext, 0, len(plaintext))
+if rc != 0:
+    sys.exit(f"error: hkdfguard_encrypt returned {rc}")
+print(out.value.decode("ascii"))
+```
+
+Install it where only root can change it, and where the application's account can run it:
+
+```sh
+sudo install -m 0755 -o root -g root hkdfguard-encrypt /usr/local/bin/hkdfguard-encrypt
+```
+
+The script calls `hkdfguard_harden_process` before reading the secret, which turns off core
+dumps and same-user debugging for it. It takes the secret from standard input, or prompts for
+it without echo, and never from the command line, where `/proc` and your shell history would
+expose it.
+
+### Encrypt a secret
+
+Give the key file, the service, and the secret name. The script prompts for the secret and
+prints the encrypted value; keep the value wherever is convenient, since it is useless without
+the key:
+
+```bash
+sudo -u myapp hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    -sn com.example.myapp -sid Database:Password > db-password.enc
+```
+
+```text
+Secret:
+```
+
+Your own shell writes `db-password.enc`, so it belongs to you, not to `myapp`. Or pipe the
+secret from the program that holds it, for example Vault:
+
+```bash
+vault kv get -field=password secret/myapp/db |
+    sudo -u myapp hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+        -sn com.example.myapp -sid Database:Password > db-password.enc
+```
+
+If a script must hold the secret in a variable, prompt with `read -s` and pass it on with
+`printf`, which is built into bash, so the secret never appears in another process's arguments:
+
+```bash
+read -rsp 'Secret: ' SECRET; echo
+printf '%s' "$SECRET" | sudo -u myapp hkdfguard-encrypt \
+    -kf /etc/hkdfguard/keys/myapp/myapp.v1.key -sn com.example.myapp -sid Api:Key > api-key.enc
+unset SECRET
+```
+
+- `-alg chachapoly` encrypts with ChaCha20-Poly1305 instead of AES-256-GCM. Decrypt must name
+  the same algorithm. The language libraries' values are AES-256-GCM, so keep the default,
+  `aesgcm256`, for anything they read.
+- `--purpose cache` binds the value as the libraries' caches do, rather than as configuration.
+- Each run encrypts with a fresh random nonce, so the same secret gives a different value each
+  time. Both decrypt.
+
+### Decrypt a secret
+
+`hkdfguard decrypt` takes the same key file, service and secret name, plus the algorithm, and
+prints the plaintext. Feed it the value on standard input, which your own shell opens, so
+`myapp` doesn't need to read the file:
+
+```bash
+sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    -sn com.example.myapp -alg aesgcm256 -sid Database:Password \
+    --value-stdin < db-password.enc
+```
+
+```text
+correct horse battery staple
+```
+
+A value copied from a language library's configuration starts with `enc::v1::`. `decrypt`
+takes the bare value, so strip the prefix first:
+
+```bash
+VALUE='enc::v1::7XY+OHsBr2Z+fy914SXNke2CR+29ObugvN7YX/5w4rNd/aQBhSu5vVg8ZKYYiX/DCr2Dv5TEWy4='
+sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    -sn com.example.myapp -alg aesgcm256 -sid Database:Password -v "${VALUE#enc::v*::}"
+```
+
+To hand the secret to another program, pipe `--raw`, the exact bytes with no newline, straight
+into it, rather than through a shell variable. A variable, and above all an exported one,
+passes the secret on to every program the shell starts, and its environment is readable
+through `/proc`.
+
+```bash
+sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    -sn com.example.myapp -alg aesgcm256 -sid Database:Password \
+    --value-stdin --raw < db-password.enc |
+    myapp-migrate --password-stdin
+```
+
+- `--value-file path` reads the value from a file that the account running `decrypt` can read.
+- `--base64` prints the plaintext as base64, for a binary secret. The default text output
+  refuses a plaintext that isn't UTF-8, or that holds control characters when printing to a
+  terminal.
+- A wrong key file, service, secret name, algorithm or purpose, or an altered value, fails
+  with `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` and prints nothing. Secret names match with
+  ASCII letters in any case: `database:password` decrypts a value encrypted as
+  `Database:Password`.
+
+Every use is in the audit log: event 1008 when a process first opens the key file, and 2011
+when a value fails to authenticate.
 
 ## Monitor it
 
@@ -449,6 +641,8 @@ sudo -u myapp hkdfguard provision --service-name com.example.myapp
 | -16 | The key file was wrapped under a different key | Use the service name it was made for, or wrap it again |
 | -11 | The key file was altered, or made for a different service | Restore it, or wrap it again |
 | -39 | The key file, or a folder above it, is owned or writable by someone the security model doesn't trust | Move it to a folder prepared as in [step 5](#5-prepare-a-folder-for-key-files), and wrap it again as root or a deployer |
+| -40 | The key file isn't inside a folder the policy allows key files in | Wrap it again under `/etc/hkdfguard/keys` or `/var/lib/hkdfguard/keys`, or add its folder to `[key_files] roots` |
+| -117 | `decrypt` couldn't authenticate the value | Use the key file, service, secret name, algorithm and purpose it was encrypted with |
 | -37 | The key file holds an *unwrapped* key | Treat it as exposed: delete the file and rotate the DEK |
 | -80 | A deployer group doesn't exist or is too broad | Fix `deployer_groups` in the policy |
 
