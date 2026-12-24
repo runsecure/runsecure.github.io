@@ -381,9 +381,10 @@ decrypts only under the name it was encrypted with. This is the format the .NET,
 Node and Python libraries read, so they can use these values too. In their configuration,
 a value is written `enc::v1::` followed by the value, where `v1` is the key's version.
 
-Both need exactly what your application needs: the TPM, the service's `.tpmkey` and
-`.tpmauth` files, and read access to the key file. So run them as the application's account,
-with `sudo -u myapp`, as below. Neither needs the deployer role.
+Neither needs root. They need the same access your application has: the TPM, the service's
+`.tpmkey` and `.tpmauth` files, and read access to the key file. In this guide, two accounts
+have it: the application's own account, `myapp`, and the deployer account from
+[step 5](#5-prepare-a-folder-for-key-files). Run the commands below as either one.
 
 ### Save the encrypt helper
 
@@ -471,7 +472,7 @@ prints the encrypted value; keep the value wherever is convenient, since it is u
 the key:
 
 ```bash
-sudo -u myapp hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
     -sn com.example.myapp -sid Database:Password > db-password.enc
 ```
 
@@ -479,12 +480,11 @@ sudo -u myapp hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
 Secret:
 ```
 
-Your own shell writes `db-password.enc`, so it belongs to you, not to `myapp`. Or pipe the
-secret from the program that holds it, for example Vault:
+Or pipe the secret from the program that holds it, for example Vault:
 
 ```bash
 vault kv get -field=password secret/myapp/db |
-    sudo -u myapp hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
         -sn com.example.myapp -sid Database:Password > db-password.enc
 ```
 
@@ -493,8 +493,8 @@ If a script must hold the secret in a variable, prompt with `read -s` and pass i
 
 ```bash
 read -rsp 'Secret: ' SECRET; echo
-printf '%s' "$SECRET" | sudo -u myapp hkdfguard-encrypt \
-    -kf /etc/hkdfguard/keys/myapp/myapp.v1.key -sn com.example.myapp -sid Api:Key > api-key.enc
+printf '%s' "$SECRET" | hkdfguard-encrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
+    -sn com.example.myapp -sid Api:Key > api-key.enc
 unset SECRET
 ```
 
@@ -508,13 +508,11 @@ unset SECRET
 ### Decrypt a secret
 
 `hkdfguard decrypt` takes the same key file, service and secret name, plus the algorithm, and
-prints the plaintext. Feed it the value on standard input, which your own shell opens, so
-`myapp` doesn't need to read the file:
+prints the plaintext:
 
 ```bash
-sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
-    -sn com.example.myapp -alg aesgcm256 -sid Database:Password \
-    --value-stdin < db-password.enc
+hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key -sn com.example.myapp \
+    -alg aesgcm256 -sid Database:Password --value-file db-password.enc
 ```
 
 ```text
@@ -526,8 +524,8 @@ takes the bare value, so strip the prefix first:
 
 ```bash
 VALUE='enc::v1::7XY+OHsBr2Z+fy914SXNke2CR+29ObugvN7YX/5w4rNd/aQBhSu5vVg8ZKYYiX/DCr2Dv5TEWy4='
-sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
-    -sn com.example.myapp -alg aesgcm256 -sid Database:Password -v "${VALUE#enc::v*::}"
+hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key -sn com.example.myapp \
+    -alg aesgcm256 -sid Database:Password -v "${VALUE#enc::v*::}"
 ```
 
 To hand the secret to another program, pipe `--raw`, the exact bytes with no newline, straight
@@ -536,13 +534,12 @@ passes the secret on to every program the shell starts, and its environment is r
 through `/proc`.
 
 ```bash
-sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
-    -sn com.example.myapp -alg aesgcm256 -sid Database:Password \
-    --value-stdin --raw < db-password.enc |
+hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key -sn com.example.myapp \
+    -alg aesgcm256 -sid Database:Password --value-file db-password.enc --raw |
     myapp-migrate --password-stdin
 ```
 
-- `--value-file path` reads the value from a file that the account running `decrypt` can read.
+- `--value-stdin` reads the value from standard input instead.
 - `--base64` prints the plaintext as base64, for a binary secret. The default text output
   refuses a plaintext that isn't UTF-8, or that holds control characters when printing to a
   terminal.
@@ -551,8 +548,9 @@ sudo -u myapp hkdfguard decrypt -kf /etc/hkdfguard/keys/myapp/myapp.v1.key \
   ASCII letters in any case: `database:password` decrypts a value encrypted as
   `Database:Password`.
 
-Every use is in the audit log: event 1008 when a process first opens the key file, and 2011
-when a value fails to authenticate.
+An account without the access fails with status -3, -4 or a file error, as an application
+would; see [Troubleshooting](#troubleshooting). Every use is in the audit log: event 1008 when
+a process first opens the key file, and 2011 when a value fails to authenticate.
 
 ## Monitor it
 
